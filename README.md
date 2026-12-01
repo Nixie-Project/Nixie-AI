@@ -1,17 +1,17 @@
 <h1 align="center">NIXIE AI</h1>
 
 <p align="center">
-  <strong>Независимый AI-модуль и сервис генерации 3D-моделей (glTF 2.0 / GLB) по текстовому промпту для игрового движка Pixel Engine.</strong>
+  <strong>Standalone AI module and service for generating 3D models (glTF 2.0 / GLB) from text prompts for the Pixel Engine game engine.</strong>
 </p>
 
 <p align="center">
-  <a href="#-обзор">Обзор</a> •
-  <a href="#-возможности">Возможности</a> •
-  <a href="#-архитектура">Архитектура</a> •
-  <a href="#-структура-репозитория">Структура</a> •
-  <a href="#-http-api-и-cli">API и CLI</a> •
+  <a href="#-overview">Overview</a> •
+  <a href="#-features">Features</a> •
+  <a href="#-architecture">Architecture</a> •
+  <a href="#-repository-structure">Structure</a> •
+  <a href="#-http-api-and-cli">API & CLI</a> •
   <a href="#-roadmap">Roadmap</a> •
-  <a href="docs/BLUEPRINT.md">Полный Blueprint</a>
+  <a href="docs/BLUEPRINT.md">Full Blueprint</a>
 </p>
 
 <p align="center">
@@ -23,34 +23,36 @@
 </p>
 
 > [!NOTE]
-> Репозиторий находится на этапе архитектуры и инициализации. Полная спецификация, промпты, дизайн DSL и чек-лист разработки лежат в [docs/BLUEPRINT.md](docs/BLUEPRINT.md).
+> This repository is currently in the architecture and initialization stage. The full specification, prompts, DSL design, and development checklist live in [docs/BLUEPRINT.md](docs/BLUEPRINT.md).
 
 ---
 
-## 🌟 Обзор
+## 🌟 Overview
 
-**Nixie AI** — автономный Python-сервис и CLI-инструмент, который по текстовому промпту (например, `Generate a low-poly wooden house with a red roof`) строит статические 3D-модели и экспортирует их сразу в двух согласованных представлениях:
+**Nixie AI** is a standalone Python service and CLI tool that builds static 3D models from a text prompt (for example, `Generate a low-poly wooden house with a red roof`) and exports them simultaneously in two consistent representations:
 
-- `model.gltf` + `model.bin` + `textures/*.png` (с относительными путями);
-- `model.glb` — автономный бинарный контейнер из той же сцены.
+- `model.gltf` + `model.bin` + `textures/*.png` (with relative paths);
+- `model.glb` — a self-contained binary container exported from the exact same scene.
 
-Модуль работает по схеме **LLM + Headless Blender**: вся 3D-сборка, стыковка деталей, UV-развёртка, запекание текстур и экспорт происходят локально на обычном CPU без собственной видеокарты, а внешние вызовы идут только в LLM / VLM API.
-
----
-
-## ✨ Возможности (проектируемые)
-
-- **Без локальной GPU:** генерация через текстовые/мультимодальные LLM API + фоновый `Blender 4.2 LTS --background`.
-- **Чистый DSL (`scene_helpers.py`):** вместо хрупкого сырого `bpy` LLM использует высокоуровневые функции со стыковкой по world bounding box (`place_on_ground`, `place_on_top`, `attach_to_side`, `add_gable_roof`, `boolean_cut`).
-- **Чат-доработка моделей в ImGui-редакторе:** так как модель описывается Python-скриптом, пользователь может просить правки (*«сделай крышу острее, добавь трубу»*) и откатываться к прошлым версиям (`v1`, `v2`, ...).
-- **Engine-Safe Profile & Автовалидация:** принудительная триангуляция, Y-up, пивот bottom-center `(0, 0, 0)`, обязательные `POSITION` / `NORMAL` / `TEXCOORD_0`, проверка через официальный **Khronos `glTF-Validator`**.
-- **Самоисправление и VLM-критик:** авто-повтор по traceback'у (до 3 попыток) + визуальная проверка рендера 2×2 с 4 ракурсов через VLM.
-- **Безопасность (AST Sandbox):** статический разбор сгенерированного кода до запуска Blender, белый список импортов, таймауты и лимит полигонов.
-- **Массовая батч-генерация:** параллельный прогон списков промптов по ядрам CPU с вариациями и генерацией HTML-галереи с превью.
+The module operates on an **LLM + Headless Blender** architecture: all 3D assembly, part alignment, UV unwrapping, texture baking, and export happen locally on a standard CPU without a local GPU, while external calls only go to LLM / VLM APIs.
 
 ---
 
-## 🏛️ Архитектура
+## ✨ Features
+
+*Planned capabilities:*
+
+- **No Local GPU Required:** generation via text/multimodal LLM APIs + background `Blender 4.2 LTS --background`.
+- **Clean DSL (`scene_helpers.py`):** instead of fragile raw `bpy`, the LLM uses high-level helpers with world bounding-box alignment (`place_on_ground`, `place_on_top`, `attach_to_side`, `add_gable_roof`, `boolean_cut`).
+- **Chat-Based Model Refinement in the ImGui Editor:** because each model is described by a Python script, users can request iterative edits (*"make the roof steeper, add a chimney"*) and roll back to previous versions (`v1`, `v2`, ...).
+- **Engine-Safe Profile & Auto-Validation:** forced triangulation, Y-up, bottom-center pivot `(0, 0, 0)`, mandatory `POSITION` / `NORMAL` / `TEXCOORD_0` attributes, and validation via the official **Khronos `glTF-Validator`**.
+- **Self-Healing & VLM Critic:** automatic traceback-driven retries (up to 3 attempts) plus visual inspection of a 2×2 four-angle render through a VLM.
+- **Security (AST Sandbox):** static AST verification of generated code before launching Blender, import allowlisting, execution timeouts, and polygon safety limits.
+- **High-Throughput Batch Generation:** parallel execution of prompt lists across CPU cores with variations and automatic HTML preview gallery generation.
+
+---
+
+## 🏛️ Architecture
 
 ```mermaid
 flowchart LR
@@ -66,83 +68,85 @@ flowchart LR
     Val --> Out["GeneratedModels/<asset>/ (.gltf, .bin, textures/, .glb)"]
 ```
 
-Архитектура построена на интерфейсе `BaseGeneratorBackend` (паттерн Strategy), поэтому позже к основному процедурному бэкенду `BlenderProceduralBackend` можно подключить `ImageTo3DBackend` (для органики и персонажей) без изменения API движка.
+The architecture is built around a `BaseGeneratorBackend` interface (Strategy pattern), making it possible to plug in an `ImageTo3DBackend` (for organics and characters) alongside the primary procedural `BlenderProceduralBackend` later without changing the engine-facing API.
 
 ---
 
-## 📁 Структура репозитория (целевая)
+## 📁 Repository Structure
 
-> Подробное назначение каждого файла описано в разделе 3 документа [docs/BLUEPRINT.md](docs/BLUEPRINT.md).
+*Target layout — see Section 3 of [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for a detailed description of every file.*
 
 ```text
 Nixie-AI/
 ├── docs/
-│   └── BLUEPRINT.md               # Полный архитектурный и инженерный гайд
-├── configs/                       # YAML-конфиги моделей LLM, бюджетов и стилей
-├── prompts/                       # Системные промпты (Planner, Coder, Refiner, Fixer, Critic) + few-shot примеры
-├── blender_runtime/               # Скрипты, выполняемые внутри Headless Blender (scene_helpers, preview, export)
+│   └── BLUEPRINT.md               # Full architectural and engineering guide
+├── configs/                       # YAML configs for LLM models, budgets, and styles
+├── prompts/                       # System prompts (Planner, Coder, Refiner, Fixer, Critic) + few-shot examples
+├── blender_runtime/               # Scripts executed inside Headless Blender (scene_helpers, preview, export)
 ├── src/nixie_ai/
-│   ├── api/                       # FastAPI роуты (/sessions, /jobs, /models, /health)
+│   ├── api/                       # FastAPI routes (/sessions, /jobs, /models, /health)
 │   ├── core/                      # Orchestrator, JobManager, SQLite SessionStore, CostTracker
-│   ├── llm/                       # Единый LLM/VLM клиент, загрузчик промптов, парсеры
-│   ├── security/                  # AST Sandbox и ресурсные лимиты
-│   ├── backends/                  # BaseGeneratorBackend, BlenderProceduralBackend, задел под ImageTo3D
-│   ├── validation/                # Khronos glTF-Validator + проверки геометрии (trimesh / pygltflib)
-│   └── cli/                       # Typer CLI (gen, batch, serve) и генератор HTML-галереи
-├── scripts/                       # Скрипты установки инструментов и smoke-тесты Blender
-├── tests/                         # Тесты sandbox, scene_helpers, glTF-экспорта и API
-└── GeneratedModels/               # Выходная директория моделей (.gitignore)
+│   ├── llm/                       # Unified LLM/VLM client, prompt loader, parsers
+│   ├── security/                  # AST Sandbox and resource limits
+│   ├── backends/                  # BaseGeneratorBackend, BlenderProceduralBackend, future ImageTo3D stub
+│   ├── validation/                # Khronos glTF-Validator + geometry checks (trimesh / pygltflib)
+│   └── cli/                       # Typer CLI (gen, batch, serve) and HTML gallery builder
+├── scripts/                       # Tool installation scripts and Blender smoke tests
+├── tests/                         # Tests for sandbox, scene_helpers, glTF export, and API
+└── GeneratedModels/               # Default model output directory (.gitignore)
 ```
 
 ---
 
-## 🛠️ Стек технологий
+## 🛠️ Tech Stack
 
-| Компонент | Инструмент |
+| Component | Tool |
 |---|---|
-| Язык и пакетный менеджер | **Python 3.11+**, **`uv`** |
-| API и валидация схем | **FastAPI**, **Uvicorn**, **Pydantic v2** |
-| Хранилище сессий | **SQLite** |
-| Провайдеры LLM / VLM | **`litellm`** (Gemini, Claude, GPT, DeepSeek, Ollama) |
-| 3D-сборка и экспорт | **Blender 4.2 LTS** (Headless CPU) |
-| Инспекция и валидация glTF | **Khronos `glTF-Validator`**, **`trimesh`**, **`pygltflib`**, **`Pillow`** |
+| Language & Package Manager | **Python 3.11+**, **`uv`** |
+| API & Schema Validation | **FastAPI**, **Uvicorn**, **Pydantic v2** |
+| Session Storage | **SQLite** |
+| LLM / VLM Providers | **`litellm`** (Gemini, Claude, GPT, DeepSeek, Ollama) |
+| 3D Assembly & Export | **Blender 4.2 LTS** (Headless CPU) |
+| glTF Inspection & Validation | **Khronos `glTF-Validator`**, **`trimesh`**, **`pygltflib`**, **`Pillow`** |
 | CLI | **`typer`**, **`rich`** |
 
 ---
 
-## 🚀 HTTP API и CLI (целевой интерфейс)
+## 🚀 HTTP API and CLI
+
+*Target interface:*
 
 ### CLI
 ```bash
-# Одиночная генерация модели
+# Single model generation
 uv run nixie-ai gen "low-poly wooden house with a red roof" --out GeneratedModels/house_001 --textures
 
-# Массовая генерация списка промптов на 4 воркерах CPU
+# Batch generation from a prompt list across 4 CPU workers
 uv run nixie-ai batch scripts/batch_prompts_starter.txt --workers 4 --quality draft --variations 3
 
-# Запуск локального HTTP-сервера для Pixel Engine
+# Start local HTTP server for Pixel Engine
 uv run nixie-ai serve --host 127.0.0.1 --port 8000
 ```
 
-### Основные эндпоинты для интеграции с Pixel Engine (ImGui Chat)
+### Core Endpoints for Pixel Engine (ImGui Chat) Integration
 
-| Метод | Эндпоинт | Назначение |
+| Method | Endpoint | Purpose |
 |---|---|---|
-| `GET` | `/health` | Проверка готовности сервиса, Blender и `glTF-Validator` |
-| `POST` | `/sessions` | Создание новой чат-сессии |
-| `POST` | `/sessions/{id}/messages` | Отправка промпта или правки модели (`202 Accepted` + `job_id`) |
-| `GET` | `/jobs/{job_id}` | Polling статуса (`building` → `done`) и путей к `.gltf` / `.glb` |
-| `POST` | `/sessions/{id}/rollback/{version}` | Откат к предыдущей версии модели в сессии |
-| `GET` | `/models` | Каталог сгенерированных ассетов и превью |
+| `GET` | `/health` | Check readiness of the service, Blender, and `glTF-Validator` |
+| `POST` | `/sessions` | Create a new chat session |
+| `POST` | `/sessions/{id}/messages` | Send a prompt or model edit (`202 Accepted` + `job_id`) |
+| `GET` | `/jobs/{job_id}` | Poll job status (`building` → `done`) and retrieve `.gltf` / `.glb` paths |
+| `POST` | `/sessions/{id}/rollback/{version}` | Roll back to a previous model version in the session |
+| `GET` | `/models` | Catalog of generated assets and preview renders |
 
 ---
 
 ## 🗺️ Roadmap
 
-- **Фаза 0:** Инициализация `uv`-проекта, установка Blender 4.2 LTS и `glTF-Validator`, smoke-тест headless-экспорта куба.
-- **Фаза 1:** Базовый DSL `scene_helpers.py`, `ast_sandbox.py`, рендер превью 2×2, CLI `nixie-ai gen`, проверка первых 15 промптов.
-- **Фаза 2:** `Planner LLM`, `VLM Visual Critic`, процедурные материалы с Cycles CPU baking в `textures/*.png`, геометрические проверки.
-- **Фаза 3:** FastAPI-сервер, SQLite-версионирование чата, интеграция с ImGui-чатом и glTF-загрузчиком Pixel Engine.
-- **Фаза 4:** Параллельный `batch`-режим, учёт стоимости токенов и HTML-галерея ассетов.
+- **Phase 0:** Initialize `uv` project, install Blender 4.2 LTS and `glTF-Validator`, run headless cube export smoke test.
+- **Phase 1:** Implement core DSL `scene_helpers.py`, `ast_sandbox.py`, 2×2 preview renderer, `nixie-ai gen` CLI, and test the first 15 prompts.
+- **Phase 2:** Add `Planner LLM`, `VLM Visual Critic`, procedural materials with Cycles CPU baking into `textures/*.png`, and geometry checks.
+- **Phase 3:** Build FastAPI server, SQLite chat versioning, and integration with Pixel Engine's ImGui chat and glTF loader.
+- **Phase 4:** Implement parallel `batch` mode, token cost tracking, and HTML asset gallery.
 
-Детальный чек-лист, черновики промптов, спецификация формата результата и список известных проблем Blender собраны в **[docs/BLUEPRINT.md](docs/BLUEPRINT.md)**.
+The detailed checklist, draft prompts, output format specification, and list of known Blender gotchas are collected in **[docs/BLUEPRINT.md](docs/BLUEPRINT.md)**.
