@@ -34,8 +34,8 @@ In **v2**, we keep the clean modular architecture of the prototype and design th
 
 | Layer | Team Choice (Free Tier) | Free Tier Limits & Details |
 |---|---|---|
-| **Compute / Runtime** | **Hugging Face Spaces (`Gradio` SDK + mounted FastAPI)** *(alternative pure-Docker Sculta-only host: Render Free)* | **2 vCPU + 16 GB RAM** free with no credit card (`CPU Basic`, port `7860`, sleeps after 48h idle). Runs FastAPI API + `/ui` test panel via `gr.mount_gradio_app`; system deps via `packages.txt`. (HF Docker SDK is Paid; Render Free has only 512 MB RAM) |
-| **Database** | **Supabase (`supabase.com`)** — PostgreSQL | **500 MB** DB (~60k+ model versions), free with no credit card. Local `pytest` uses automatic SQLite fallback |
+| **Compute / Runtime** | **Hugging Face Spaces (`Gradio` SDK + mounted FastAPI)** *(alternative pure-Docker Sculta-only host: Render Free)* | **2 vCPU + 16 GB RAM** free with no credit card (`CPU Basic`, port `7860`, sleeps after 48h idle). Runs FastAPI API + `/ui` test panel via `gr.mount_gradio_app`; system deps via `packages.txt`. Scales cleanly later without code rewrites to **Oracle Cloud Always Free** (4 ARM vCPU / 24 GB RAM) or a multi-core VPS / worker pool (stateless API + Postgres `jobs` table) |
+| **Database** | **Supabase (`supabase.com`)** — PostgreSQL | **500 MB** DB (~60k+ model versions), free with no credit card. Local `pytest` uses automatic SQLite fallback. Keep-alive ping via `GET /health` (`SELECT 1`) prevents 7-day Free-tier auto-pause |
 | **3D Asset Storage** | **Supabase Storage** *(S3 API via `boto3`)* | **1 GB** free (~3,000 low-poly models or ~300–600 with textures), no credit card. Easily switchable to **Cloudflare R2 (10 GB)** later via `S3_*` env vars |
 | **Team Secrets** | **Doppler** (`nixie-ai / dev` and `prod`) | Free for up to 5 members. Locally run via `doppler run -- ...`; on HF Spaces synced to Space Secrets |
 | **LLM / VLM Providers** | **Google AI Studio (Gemini)** → **NVIDIA NIM Free** | Automatic `NIXIE_LLM_FALLBACKS` / `NIXIE_CRITIC_FALLBACKS` cascade on `429 RateLimit` (`Gemini 3.8→2.5` → `NVIDIA NIM`) |
@@ -75,20 +75,22 @@ flowchart TD
     API --> JM["JobManager (async background tasks)"]
     JM --> Orch["PipelineOrchestrator (State Machine + SessionStore)"]
 
-    Orch --> Pin{"Existing previous_script in session? (mode=refine)"}
-    Pin -->|"Yes (Backend Pinning)"| Keep["Pin backend_used from previous version vN"]
-    Pin -->|"No (new asset)"| Router{"BackendRouter (auto | sculta | blender)"}
+    Orch --> First{"Session empty (v0) or explicit backend?"}
+    First -->|"Yes (1 LLM call)"| Router{"BackendRouter (auto | sculta | blender)"}
+    First -->|"No (follow-up turn)"| Turn["Unified Single-Shot LLM (Intent + Plan + Code in 1 call)"]
+    Turn -->|"chat_only"| ChatReply["Text-only assistant reply (skip 3D build)"]
+    Turn -->|"refine (same backend)"| Switch{"Execute on Backend"}
+    Turn -->|"new_asset / cross-backend switch"| Router
 
-    Keep --> Switch
-    Router --> Switch{"Select Backend"}
+    Router --> Switch
 
-    Switch -->|"Sculta (architecture, props, CSG)"| ScultaLLM["Coder / Refiner LLM (Sculta-Pipe)"]
+    Switch -->|"Sculta (architecture, props, CSG)"| ScultaLLM["Single-Shot Plan+Code LLM (Sculta-Pipe)"]
     ScultaLLM --> ScultaRun["sculta eval --scene --strict --critique"]
     ScultaRun -->|"Syntax / Manifold / Critique Error"| ScultaFix["Fixer LLM (up to 3 attempts)"]
     ScultaFix --> ScultaRun
     ScultaRun -->|"model.glb + preview.png"| Post["Shared Post-Processor (GLB -> glTF+bin, TEXCOORD_0, pivot min_y=0)"]
 
-    Switch -->|"Blender (organics, PNG textures)"| BlLLM["Coder / Refiner LLM (scene_helpers DSL)"]
+    Switch -->|"Blender (organics, PNG textures)"| BlLLM["Single-Shot Plan+Code LLM (scene_helpers DSL)"]
     BlLLM --> Sandbox["AST Security Sandbox (ast_sandbox.py)"]
     Sandbox -->|"SandboxViolation"| BlFix["Fixer LLM (up to 3 attempts)"]
     Sandbox -->|"Passed"| BlRun["Headless Blender runner.py + scene_helpers + preview_render"]
@@ -127,8 +129,12 @@ Inside the engine's ImGui chat, users see one clean 3-option dropdown (no low-le
 3. **`Organic / Textures` (`blender`)** — forces Headless Blender (~7s: trees, rocks, baked PNG textures).
 
 > [!IMPORTANT]
-> **Backend Pinning Rule for Chat Refinements (`mode="refine"`):**
-> If `v1` in a session was generated with `sculta`, any subsequent edit `v2` (*"make the roof taller"*) **must stay on `sculta`** — because `Refiner LLM` edits `script.sculta`, not Python (and vice versa for `blender`). Switching backends is only allowed when starting a fresh asset (`mode="generate"`).
+> **Single-Shot Unified Prompt, Asset Groups & Backend Pinning (`mode="auto"`):**
+> To conserve free-tier LLM RPM quotas, **normal generation (`v0` / new asset) and same-backend `refine` execute in 1 single LLM call total** (not 3 separate Planner + Intent + Coder calls). The prompt accepts **any language** (e.g. Russian or English) and returns one unified response combining intent & asset-group resolution, compact blueprint planning, `detected_language` metadata, English `assistant_reply` / localized reply matching `detected_language`, and the target script (`script.sculta` or `script.py`):
+> 1. **`refine`** (*"make the roof taller"*, *"go back to the house and add a chimney"*): loads `previous_script` from the target `asset_group_id`'s latest version (`vN`), isolates `chat_history` strictly to that `asset_group_id` (so earlier/other objects never leak into edits), sets `parent_version = vN`, and enforces **Backend Pinning** — if `vN` was built with `sculta`, `vN+1` stays on `sculta` because the Refiner edits `script.sculta`, not Python (and vice versa for `blender`). Executed in **1 LLM call**.
+> 2. **`new_asset`** (*"looks great, now create a goat"*): assigns a fresh `asset_group_id`, resets `previous_script = None`, sets `parent_version = NULL`, **unlocks `BackendRouter`** (using `recommended_backend` / heuristics, so a goat routes to `blender` even though the house used `sculta`), preserves the session's `style_preset`, and keeps earlier asset groups intact in history and `/models`. If a follow-up triggers a cross-backend switch (e.g., `sculta` -> `blender`), it returns `{intent: "new_asset", english_prompt, recommended_backend: "blender", detected_language}` and triggers the target backend's single-shot Plan+Code call.
+> 3. **`chat_only`** (*"awesome, thanks!"*, *"how many triangles does it have?"*): replies immediately in `detected_language` (`assistant_reply`) without invoking Sculta or Blender.
+> - **Separate LLM calls run ONLY as post-checks / recovery:** `Fixer LLM` (only if build or deterministic geometry validation fails) and `VLM Visual Critic` (only when `quality="hero"` to inspect `preview.png`).
 
 ### 2.4. Asynchronous HTTP Cycle (`sequenceDiagram`)
 
@@ -292,7 +298,8 @@ Below is every file in our clean v2 architecture (including modules we will writ
 - **Purpose:** Enforces the **Engine-Safe Profile** on exported assets before delivery.
 - **Checks:**
   1. `_check_gltf_json(gltf_path)`: valid JSON, relative URIs only (`buffers[].uri`, `images[].uri` exist on disk, no `C:\`, `/`, `://`, `..`), `mode == 4` (`TRIANGLES`), required `POSITION`, `NORMAL`, `TEXCOORD_0`.
-  2. `_check_glb_geometry(glb_path)`: loads via `trimesh.load(..., force="scene")`, checks finite coordinates/normals (no `NaN`/`Inf`), `0 < triangles <= poly_budget`, reasonable bounds (`min_bound_meters .. max_bound_meters`), and bottom-center ground pivot (`abs(min_y) <= ground_tolerance`).
+  2. `_check_glb_geometry(glb_path)`: loads via `trimesh.load(..., force="scene")`, checks finite coordinates/normals (no `NaN`/`Inf`), `min_triangles <= triangles <= poly_budget` (default `min_triangles = 12` to reject empty or single-cube degeneracy), floating-island detection (`trimesh.split()`), reasonable bounds (`min_bound_meters .. max_bound_meters`), and bottom-center ground pivot (`abs(min_y) <= ground_tolerance`).
+- **Two-Tier Quality Gate:** Tier 1 deterministic Python geometry checks (~50 ms) validate exact structural/Engine-Safe rules, while Tier 2 `VLM Visual Critic` inspects the 4-view `preview.png` for semantic likeness and visual defects.
 - **Returns:** `ValidationReport(passed, errors, warnings, stats)`.
 
 #### `gltf_validator.py`
@@ -317,7 +324,7 @@ Below is every file in our clean v2 architecture (including modules we will writ
 
 #### `client.py`
 - `LLMClient(Protocol)`: `async def complete(messages, model=None, temperature=0.2, max_tokens=4096) -> str`.
-- `LiteLLMClient`: sets `LITELLM_LOCAL_MODEL_COST_MAP=True` before importing `litellm`, filters fallback chains (`NIXIE_LLM_FALLBACKS` / `NIXIE_CRITIC_FALLBACKS`) to models whose provider API keys exist in `os.environ`, and automatically fails over on `RateLimitError` / `429` in priority order (**Gemini 3.8 → 3.6 → 3.5 → 3.1-lite → Gemini 2.5 → NVIDIA NIM Free**).
+- `LiteLLMClient`: sets `LITELLM_LOCAL_MODEL_COST_MAP=True` before importing `litellm`, filters fallback chains (`NIXIE_LLM_FALLBACKS` / `NIXIE_CRITIC_FALLBACKS`) to models whose provider API keys exist in `os.environ`, automatically fails over on `RateLimitError` / `429` in priority order (**Gemini 3.8 → 3.6 → 3.5 → 3.1-lite → Gemini 2.5 → NVIDIA NIM Free**), maintains a **60-second in-memory cooldown** (`rate_limit_cooldown_sec`) per rate-limited model so subsequent requests jump straight to a healthy model, and raises a structured `provider_rate_limited` error if all configured providers are exhausted.
 - `MockLLMClient`: offline deterministic mock for `pytest` (matches keywords only after `TASK:` / `USER EDIT REQUEST:`, never inside `REFERENCE EXAMPLES:`).
 
 ---
@@ -336,8 +343,9 @@ Below is every file in our clean v2 architecture (including modules we will writ
 ### 4.8. Backends & Router (`src/nixie_ai/backends/`)
 
 - **`base.py`:** `Strategy` pattern interface (`GenerationRequest`, `GenerationArtifact`, `BaseGeneratorBackend`).
-- **`sculta.py`:** Primary fast backend (~0.5s). Runs `sculta eval --scene --strict --critique --json --out model.glb --render .nixie/preview.png --size 1024 script.sculta`, feeds syntax/manifold/critique errors back to `Fixer LLM` (up to `max_retries`), runs `postprocessor.py`, then `geometry_checks.py`.
-- **`blender_procedural.py`:** Organic/textures backend (~7s). Runs AST Sandbox → Headless Blender subprocess → Pillow 2×2 preview stitcher → `geometry_checks.py`, with `Fixer LLM` retry loop.
+- **`sculta.py`:** Primary fast backend (~0.5s). Runs `sculta eval --scene --strict --critique --json --out model.glb --render .nixie/preview.png --size 1024 script.sculta` with a sanitized subprocess `env`, feeds syntax/manifold/critique errors back to `Fixer LLM` (up to `max_retries`), runs `postprocessor.py`, then `geometry_checks.py`.
+- **`blender_procedural.py`:** Organic/textures backend (~7s). Runs AST Sandbox → Headless Blender subprocess (sanitized `env`) → Pillow 2×2 preview stitcher → `geometry_checks.py`, with `Fixer LLM` retry loop.
+- **Subprocess Environment Isolation:** Both backends spawn child processes with a minimal sanitized `env` (`PATH`, `HOME`/`USERPROFILE`, `TEMP` only — stripping `GEMINI_API_KEY`, `NVIDIA_NIM_API_KEY`, `DATABASE_URL`, `S3_*`, `NIXIE_SERVER_API_KEY`) as defense-in-depth alongside `ast_sandbox.py` and prompt hardening.
 - **`router.py`:** `BackendRouter` selecting `ScultaBackend` vs `BlenderProceduralBackend` for `backend="auto"|"sculta"|"blender"`.
 
 ---
@@ -345,14 +353,16 @@ Below is every file in our clean v2 architecture (including modules we will writ
 ### 4.9. Core Orchestration, DB & Cloud Storage (`src/nixie_ai/core/`, `src/nixie_ai/storage/`)
 
 #### `core/session_store.py`
-- Stores chat sessions, message history, and versioned scripts (`v1`, `v2`, ...) with `rollback`. Uses **Supabase PostgreSQL** (`DATABASE_URL` via `psycopg`) in cloud/dev and automatic **SQLite** fallback when `DATABASE_URL` is unset (e.g., `pytest` in `tmp_path`).
+- Stores chat sessions, message history, and versioned scripts (`v1`, `v2`, ...) with `rollback`. Uses **Supabase PostgreSQL** (`DATABASE_URL` via `psycopg` + **`psycopg_pool`** connection pooling reusing 3–5 persistent connections to Supabase Transaction Pooler instead of reconnecting per request) in cloud/dev and automatic **SQLite** fallback when `DATABASE_URL` is unset (e.g., `pytest` in `tmp_path`).
 
 ```mermaid
 erDiagram
     SESSIONS ||--o{ MESSAGES : has
     SESSIONS ||--o{ VERSIONS : tracks
+    SESSIONS ||--o{ JOBS : runs
     SESSIONS {
         string session_id PK
+        string client_id "From X-Client-ID header"
         string style_preset
         string output_root
         int current_version
@@ -362,6 +372,7 @@ erDiagram
     MESSAGES {
         int id PK
         string session_id FK
+        string asset_group_id
         string role
         string content
         int version
@@ -371,6 +382,10 @@ erDiagram
         int id PK
         string session_id FK
         int version
+        int parent_version "NULL for new_asset, vN for refine"
+        string asset_group_id
+        string asset_label
+        string language "en | ru | ..."
         string backend_used "sculta | blender"
         string prompt
         string script_code
@@ -388,22 +403,38 @@ erDiagram
         float elapsed_sec
         string created_at
     }
+    JOBS {
+        string job_id PK
+        string session_id FK
+        string status "queued | building | done | failed"
+        float progress
+        int queue_position
+        string intent "refine | new_asset | chat_only"
+        string assistant_reply
+        int version
+        string backend_used
+        string result_json
+        string error_code
+        string error_message
+        string created_at
+        string updated_at
+    }
 ```
 
 #### `storage/` (`base.py`, `s3_storage.py`, `local_storage.py`)
 - **`LocalAssetStorage`:** keeps files in `GeneratedModels/` and serves them via `GET /assets/{asset_id}/{filename}` for local testing.
-- **`S3AssetStorage`:** packages `model.gltf` + `model.bin` + `textures/` into `bundle.zip`, uploads `model.glb`, `bundle.zip`, and `preview.png` to **Supabase Storage** (`boto3` using `S3_ENDPOINT_URL`, `S3_REGION`, `S3_BUCKET`), and returns public HTTPS URLs (`S3_PUBLIC_BASE_URL/...`).
+- **`S3AssetStorage`:** packages `model.gltf` + `model.bin` + `textures/` into `bundle.zip`, uploads `model.glb`, `bundle.zip`, and `preview.png` to **Supabase Storage** (`boto3` using `S3_ENDPOINT_URL`, `S3_REGION`, `S3_BUCKET`), and returns public HTTPS URLs (`S3_PUBLIC_BASE_URL/...`). Implements **S3 Storage Hygiene** & **Ephemeral Disk Cleanup**: uploads only validated final versions (never failed retry attempts or `.nixie/` temp files), compresses `preview.png` (`<= 250 KB`), provides `delete_prefix()` for `DELETE /sessions/{id}`, and when `NIXIE_STORAGE_BACKEND=s3`, builds inside `tempfile.TemporaryDirectory()` which is deleted immediately after `publish()` so container disk never fills up.
 
 #### `core/job_manager.py` & `core/orchestrator.py`
-- **`JobManager`:** in-memory async job registry (`asyncio.create_task`) so `POST /sessions/{id}/messages` returns `202 Accepted` immediately without blocking the C++ render loop.
-- **`PipelineOrchestrator`:** validates session, checks `mode=refine` + Backend Pinning (`backend_used` from current version), routes to backend, invokes `AssetStorage.publish()`, saves version to DB, and updates `JobState`.
+- **`JobManager`:** **in-memory RAM cache over the DB `jobs` table** + `asyncio.create_task` + per-backend `asyncio.Semaphore` concurrency limits (`max_concurrent_sculta`, `max_concurrent_blender`) reporting `queue_position` + **per-session `asyncio.Lock`** (prevents double-click race conditions on `UNIQUE(session_id, version)`). `GET /jobs/{job_id}` reads from RAM in `~0.1 ms` with zero Postgres load during 500 ms polling; DB is written only on state transitions and read on cache miss after restarts (interrupted `building`/`queued` jobs are marked `failed ("server restarted")` on boot).
+- **`PipelineOrchestrator`:** validates session, runs the **Single-Shot Unified Plan+Code** flow (1 LLM call for normal generation or same-backend `refine`; separate post-check calls only for `Fixer` on errors or `VLM Critic` on `quality="hero"`), classifies multilingual follow-ups (`refine` | `new_asset` | `chat_only`, returning `english_prompt`, `recommended_backend`, `target_asset_group_id`, `detected_language`, `assistant_reply`), isolates `chat_history` by `asset_group_id`, enforces Backend Pinning on `refine` (or assigns a new `asset_group_id` + resets `previous_script` + unlocks `BackendRouter` on `new_asset`), invokes `AssetStorage.publish()`, saves version with `parent_version` and `language` to DB, and updates `jobs`.
 
 ---
 
 ### 4.10. HTTP API (`src/nixie_ai/api/`, `src/nixie_ai/main.py`)
 
 - **`api/schemas.py`:** Pydantic v2 DTOs (`HealthResponse`, `CreateSessionRequest`, `SessionResponse`, `SendMessageRequest`, `JobAcceptedResponse`, `JobStatusResponse`, `SessionHistoryResponse`, `RollbackResponse`, `ModelsListResponse`).
-- **Routes:** `routes_health.py` (`GET /health` public), `routes_sessions.py` (`POST /sessions`, `POST /sessions/{id}/messages`, `GET /sessions/{id}/history`, `POST /sessions/{id}/rollback/{ver}`), `routes_jobs.py` (`GET /jobs/{job_id}`), `routes_models.py` (`GET /models`, `GET /assets/{asset_id}/{filename}`). Protected by `X-API-Key` dependency when `NIXIE_SERVER_API_KEY` is non-empty.
+- **Routes:** `routes_health.py` (`GET /health` public, executes a lightweight `SELECT 1` DB check — also used by free UptimeRobot/cron keep-alive pings), `routes_sessions.py` (`POST /sessions`, `DELETE /sessions/{id}`, `POST /sessions/{id}/messages`, `GET /sessions/{id}/history`, `POST /sessions/{id}/rollback/{ver}`), `routes_jobs.py` (`GET /jobs/{job_id}`), `routes_models.py` (`GET /models`, `GET /assets/{asset_id}/{filename}`). Protected by `X-API-Key` dependency when `NIXIE_SERVER_API_KEY` is non-empty, **`X-Client-ID` scoping** (`GET /models` and `DELETE /sessions/{id}` operate strictly on the caller's own `client_id` sessions), and **per-client / per-IP rate limiting** (`max_requests_per_min`, default `10`) so one user cannot exhaust free LLM quotas for other users.
 - **`main.py`:** `create_app(settings=None, llm_client=None)` factory for clean `pytest` dependency injection + `lifespan` job shutdown.
 
 ---
@@ -520,7 +551,7 @@ To truly understand every single line of code, do NOT copy files randomly. Build
   - **Goal:** Enforce Engine-Safe Profile rules across `.gltf`, `.bin`, and `.glb` outputs.
   - **Files:** `src/nixie_ai/validation/geometry_checks.py`, `src/nixie_ai/validation/gltf_validator.py`, `tests/test_validation.py`.
   - **Contract:** `ValidationReport`, `validate_asset_outputs(...)`, `run_gltf_validator(...)`.
-  - **DoD:** verify relative URIs, missing `.bin`/`textures/*.png`, `mode == 4` (`TRIANGLES`), `POSITION`/`NORMAL`/`TEXCOORD_0`, finite coords/normals, `poly_budget`, `abs(min_y) <= ground_tolerance`; gracefully skip missing `gltf_validator`; unit tests for failure cases. (~3–4h)
+  - **DoD:** verify relative URIs, missing `.bin`/`textures/*.png`, `mode == 4` (`TRIANGLES`), `POSITION`/`NORMAL`/`TEXCOORD_0`, finite coords/normals, `min_triangles >= 12`, `poly_budget`, floating-island detection (`trimesh.split()`), `abs(min_y) <= ground_tolerance`; gracefully skip missing `gltf_validator`; unit tests for failure cases. (~3–4h)
 
 - [ ] **`TEYMUR-03` [P0 · Sprint 1] — Parsers, Prompt Loader & DSL Auto-Docs (`llm/`)**
   - **Goal:** Parse code/JSON blocks from LLM replies and auto-generate `scene_helpers.py` API docs via `ast` without importing `bpy`.
@@ -557,19 +588,19 @@ To truly understand every single line of code, do NOT copy files randomly. Build
 ### 6.4. Lead AI Engineer's Task Backlog (`LEAD-01` .. `LEAD-07`)
 
 - [ ] **`LEAD-01` [P0 · Sprint 1] — Core Contracts, Supabase Deps & `LiteLLMClient` Failover**
-  - **Files:** `pyproject.toml` (add `psycopg[binary]`, `boto3`), `src/nixie_ai/config.py`, `backends/base.py`, `api/schemas.py`, `llm/client.py` (skip fallback models lacking an API key and fail over across `NIXIE_LLM_FALLBACKS` / `NIXIE_CRITIC_FALLBACKS` on `429`).
+  - **Files:** `pyproject.toml` (add `psycopg[binary]`, `psycopg-pool`, `boto3`), `src/nixie_ai/config.py`, `backends/base.py`, `api/schemas.py`, `llm/client.py` (skip fallback models lacking an API key, fail over across `NIXIE_LLM_FALLBACKS` / `NIXIE_CRITIC_FALLBACKS` on `429`, 60s `429` cooldown cache + `provider_rate_limited` error).
 - [ ] **`LEAD-02` [P0 · Sprint 1] — Engine-Safe `PostProcessor`**
   - **Files:** `src/nixie_ai/validation/postprocessor.py`, `tests/test_postprocessor.py` (unpack `model.glb` → `model.gltf + model.bin`, inject box-UV `TEXCOORD_0`, center bottom pivot `min_y == 0`, package `bundle.zip`).
 - [ ] **`LEAD-03` [P0 · Sprint 1] — `ScultaBackend` Implementation**
   - **Files:** `src/nixie_ai/backends/sculta.py`, `tests/test_sculta_export.py` (`sculta eval --scene --strict --critique --json` + Fixer loop on JSON errors and `PART_INTERSECTION`).
-- [ ] **`LEAD-04` [P0 · Sprint 1] — `BackendRouter`, `SessionStore` (Postgres + SQLite), `S3AssetStorage` & `Orchestrator`**
-  - **Files:** `src/nixie_ai/backends/router.py`, `src/nixie_ai/storage/*`, `src/nixie_ai/core/*` (with Backend Pinning on `refine`).
-- [ ] **`LEAD-05` [P0 · Sprint 2] — Cloud FastAPI Server with `X-API-Key` & Asset Serving**
-  - **Files:** `src/nixie_ai/api/*`, `src/nixie_ai/main.py`, `tests/test_api_flow.py` (`/health`, `/sessions`, `/messages`, `/jobs/{id}`, `/rollback/{ver}`, `/models`, `/assets/{id}/{file}`).
-- [ ] **`LEAD-06` [P1 · Sprint 2] — Typer CLI (`--backend`, `doctor`) & `Planner LLM`**
-  - **Files:** `src/nixie_ai/cli/app.py`, `src/nixie_ai/llm/planner.py`, `prompts/planner_system.md`.
+- [ ] **`LEAD-04` [P0 · Sprint 1] — `BackendRouter`, `SessionStore` (`psycopg_pool` + SQLite), `S3AssetStorage` & `Orchestrator`**
+  - **Files:** `src/nixie_ai/backends/router.py`, `src/nixie_ai/storage/*`, `src/nixie_ai/core/*` (`psycopg_pool` connection pool, RAM cache over `jobs` table + `asyncio.Semaphore` concurrency limits + `queue_position`, per-session `asyncio.Lock`, `TemporaryDirectory` cleanup in S3 mode, `client_id` scoping, Single-Shot Unified Plan+Code flow, `asset_group_id` history isolation + `parent_version` lineage, Backend Pinning on `refine`, sanitized subprocess `env`, S3 hygiene + `delete_prefix()`).
+- [ ] **`LEAD-05` [P0 · Sprint 2] — Cloud FastAPI Server with `X-API-Key`, `X-Client-ID` & Rate Limiting**
+  - **Files:** `src/nixie_ai/api/*`, `src/nixie_ai/main.py`, `tests/test_api_flow.py` (`/health` with `SELECT 1`, `POST/DELETE /sessions`, `/messages`, `/jobs/{id}`, `/rollback/{ver}`, `/models`, `/assets/{id}/{file}`, `X-Client-ID` scoping, `max_requests_per_min` limiter).
+- [ ] **`LEAD-06` [P1 · Sprint 2] — Typer CLI (`--backend`, `doctor`, `serve`) & Single-Shot Blueprint Parser**
+  - **Files:** `src/nixie_ai/cli/app.py`, `src/nixie_ai/llm/blueprint.py` (embedded blueprint + code in 1 LLM call, saving RPM quota with no extra Planner round-trip).
 - [ ] **`LEAD-07` [P1 · Sprint 2] — Hugging Face Spaces Deployment (`Gradio` + Mounted FastAPI)**
-  - **Files:** `app.py` (`gr.mount_gradio_app` exposing FastAPI REST API + `/ui` test panel on port `7860`), `packages.txt`, `requirements.txt`, optional `Dockerfile` for local containers, Doppler `prod` config sync, deploy to Hugging Face Spaces, share OpenAPI URL + `X-API-Key` with engine dev.
+  - **Files:** `app.py` (`gr.mount_gradio_app` exposing FastAPI REST API + `/ui` test panel on port `7860`), `packages.txt`, `requirements.txt`, optional `Dockerfile` for local containers, Doppler `prod` config sync, deploy to Hugging Face Spaces, configure free uptime monitor (UptimeRobot / GitHub Actions cron every 3 days) targeting `/health` to prevent Supabase 7-day auto-pause and reduce HF Space cold starts, share OpenAPI URL + `X-API-Key` with engine dev.
 
 ---
 
@@ -789,6 +820,7 @@ def postprocess_glb_to_engine_safe(
 ```sql
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL DEFAULT 'default',
     style_preset TEXT NOT NULL,
     output_root TEXT NOT NULL,
     current_version INTEGER NOT NULL DEFAULT 0,
@@ -799,6 +831,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS messages (
     id SERIAL PRIMARY KEY,          -- SQLite: INTEGER PRIMARY KEY AUTOINCREMENT
     session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    asset_group_id TEXT,
     role TEXT NOT NULL,             -- 'user' | 'assistant' | 'system'
     content TEXT NOT NULL,
     version INTEGER,
@@ -809,6 +842,10 @@ CREATE TABLE IF NOT EXISTS versions (
     id SERIAL PRIMARY KEY,          -- SQLite: INTEGER PRIMARY KEY AUTOINCREMENT
     session_id TEXT NOT NULL REFERENCES sessions(session_id),
     version INTEGER NOT NULL,
+    parent_version INTEGER,         -- NULL for new_asset, vN for refine
+    asset_group_id TEXT NOT NULL,
+    asset_label TEXT,
+    language TEXT DEFAULT 'en',     -- detected prompt language ('en', 'ru', ...)
     backend_used TEXT NOT NULL,     -- 'sculta' | 'blender'
     prompt TEXT NOT NULL,
     script_code TEXT NOT NULL,
@@ -827,18 +864,36 @@ CREATE TABLE IF NOT EXISTS versions (
     created_at TEXT NOT NULL,
     UNIQUE(session_id, version)
 );
+
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    status TEXT NOT NULL,           -- 'queued' | 'building' | 'done' | 'failed'
+    progress REAL NOT NULL DEFAULT 0.0,
+    queue_position INTEGER NOT NULL DEFAULT 0,
+    intent TEXT,                    -- 'refine' | 'new_asset' | 'chat_only'
+    assistant_reply TEXT,
+    version INTEGER,
+    backend_used TEXT,
+    result_json TEXT,
+    error_code TEXT,                -- e.g. 'provider_rate_limited', 'validation_failed'
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 ```
 
 ### 8.5. HTTP API Contracts & Auth (`src/nixie_ai/api/schemas.py`)
 
-All protected endpoints expect header `X-API-Key: <NIXIE_SERVER_API_KEY>` (when `NIXIE_SERVER_API_KEY` is empty, auth is disabled for local dev).
+All protected endpoints expect header `X-API-Key: <NIXIE_SERVER_API_KEY>` (when `NIXIE_SERVER_API_KEY` is empty, auth is disabled for local dev). Clients may also send optional `X-Client-ID: <uuid>` (auto-generated by each engine installation) to isolate `GET /models` and `DELETE /sessions/{id}` per client, while `max_requests_per_min` enforces per-client / per-IP rate limiting.
 
 | Method | Endpoint | Request (Key Fields) | Response |
 |---|---|---|---|
-| `GET` | `/health` | — *(public healthcheck)* | `{"status":"ok","sculta_found":bool,"blender_found":bool,"available_backends":["sculta","blender"],"storage_backend":"s3\|local","db_backend":"postgres\|sqlite"}` |
+| `GET` | `/health` | — *(public healthcheck + `SELECT 1` DB keep-alive)* | `{"status":"ok","sculta_found":bool,"blender_found":bool,"available_backends":["sculta","blender"],"storage_backend":"s3\|local","db_backend":"postgres\|sqlite"}` |
 | `POST` | `/sessions` | `{"style_preset":"low_poly_stylized","output_root":null}` | `201` `SessionResponse` (`session_id`, `current_version=0`) |
+| `DELETE` | `/sessions/{id}` | — | `200` `{"deleted":true,"session_id":"..."}` (deletes session, messages, versions, jobs, and S3 objects) |
 | `POST` | `/sessions/{id}/messages` | `{"prompt":"...","backend":"auto","mode":"auto","quality":"draft","generate_textures":false,"poly_budget":10000}` | `202` `{"job_id":"...","session_id":"...","status":"queued"}` |
-| `GET` | `/jobs/{job_id}` | — | `status`, `progress`, `version`, `backend_used`, `assets` (`glb_url`, `gltf_bundle_url`, `preview_url`, local paths), `stats`, `error` |
+| `GET` | `/jobs/{job_id}` | — | `status`, `progress`, `queue_position`, `intent` (`refine\|new_asset\|chat_only`), `asset_group_id`, `detected_language`, `assistant_reply`, `version`, `backend_used`, `assets` (`glb_url`, `gltf_bundle_url`, `preview_url`, local paths), `stats`, `error_code`, `error` |
 | `GET` | `/sessions/{id}/history` | — | `session`, `messages`, `versions` |
 | `POST` | `/sessions/{id}/rollback/{ver}` | — | `{"session_id":"...","current_version":ver,"glb_url":"...","gltf_bundle_url":"...","preview_url":"..."}` |
 | `GET` | `/models` | `?limit=100` | `{"count":int,"models":[...]}` |

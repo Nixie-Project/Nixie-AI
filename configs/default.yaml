@@ -21,6 +21,7 @@ llm:
     - "nvidia_nim/thinkingmachines/inkling-2-mini"
   temperature: 0.2
   max_tokens: 4096
+  rate_limit_cooldown_sec: 60
 
 sculta:
   bin: ""
@@ -33,6 +34,7 @@ blender:
 
 validation:
   gltf_validator_bin: ""
+  min_triangles: 12
   default_poly_budget: 10000
   min_bound_meters: 0.05
   max_bound_meters: 100.0
@@ -54,3 +56,6 @@ server:
   host: "0.0.0.0"
   port: 8000
   require_api_key: false
+  max_concurrent_sculta: 4
+  max_concurrent_blender: 2
+  max_requests_per_min: 10
