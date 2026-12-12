@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "nixie-ai"
 version = "0.1.0"
-description = "AI module for procedural text-to-3D (glTF 2.0 / GLB) asset generation powered by LLMs and Headless Blender."
+description = "AI module for procedural text-to-3D (glTF 2.0 / GLB) asset generation powered by LLMs, Sculta, and Headless Blender."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
@@ -24,6 +24,9 @@ dependencies = [
     "typer>=0.13.0",
     "rich>=13.9.0",
     "httpx>=0.27.0",
+    "psycopg[binary]>=3.2.0",
+    "psycopg-pool>=3.2.0",
+    "boto3>=1.35.0",
 ]
 
 [dependency-groups]
