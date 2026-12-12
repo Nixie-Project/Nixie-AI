@@ -27,14 +27,14 @@ In **v2**, we keep the clean modular architecture of the prototype and design th
 - **Both backends pass through the same shared Post-Processor and Validator**, so the C++ engine receives the **exact same output format** whether a model was built by Sculta in 0.5s or by Blender in 7s.
 
 ### 1.3. Team Roles (2 AI Engineers)
-- **Lead AI Engineer:** owns core contracts (`BaseGeneratorBackend`, FastAPI DTOs, Postgres/SQLite schema, `AssetStorage`, `BackendRouter`), orchestration (`Orchestrator`, `JobManager`), `ScultaBackend`, `PostProcessor` (unpacking `.glb` → `.gltf + .bin`, auto-generating `TEXCOORD_0`), cloud deployment (`Dockerfile`, `docker-compose.yml`, `X-API-Key`), integration tests, and PR reviews.
+- **Lead AI Engineer:** owns core contracts (`BaseGeneratorBackend`, FastAPI DTOs, Postgres/SQLite schema, `AssetStorage`, `BackendRouter`), orchestration (`Orchestrator`, `JobManager`), `ScultaBackend`, `PostProcessor` (unpacking `.glb` → `.gltf + .bin`, auto-generating `TEXCOORD_0`), cloud deployment (Hugging Face Spaces `app.py` + `packages.txt` + `requirements.txt`, optional `Dockerfile`, `X-API-Key`), integration tests, and PR reviews.
 - **Teymur (AI Engineer #2):** owns the LLM layer (`prompt_loader`, `parsers`, `client`, system prompts & few-shot libraries), security (`ast_sandbox`), geometry validation (`geometry_checks`, `gltf_validator`), `blender_runtime` (`scene_helpers`, procedural texture baking, `preview_render`), CLI utilities, and unit test coverage.
 
 ### 1.4. Finalized Free Cloud Stack (\$0/month from Day 0)
 
 | Layer | Team Choice (Free Tier) | Free Tier Limits & Details |
 |---|---|---|
-| **Compute / Runtime** | **Hugging Face Spaces (Docker)** *(lightweight Sculta-only alternative: Render Free)* | **2 vCPU + 16 GB RAM** free with no credit card (fits Python 3.11 + `uv` + Sculta + Headless Blender; port `7860`, sleeps when idle). Render Free has only 512 MB RAM |
+| **Compute / Runtime** | **Hugging Face Spaces (`Gradio` SDK + mounted FastAPI)** *(alternative pure-Docker Sculta-only host: Render Free)* | **2 vCPU + 16 GB RAM** free with no credit card (`CPU Basic`, port `7860`, sleeps after 48h idle). Runs FastAPI API + `/ui` test panel via `gr.mount_gradio_app`; system deps via `packages.txt`. (HF Docker SDK is Paid; Render Free has only 512 MB RAM) |
 | **Database** | **Supabase (`supabase.com`)** — PostgreSQL | **500 MB** DB (~60k+ model versions), free with no credit card. Local `pytest` uses automatic SQLite fallback |
 | **3D Asset Storage** | **Supabase Storage** *(S3 API via `boto3`)* | **1 GB** free (~3,000 low-poly models or ~300–600 with textures), no credit card. Easily switchable to **Cloudflare R2 (10 GB)** later via `S3_*` env vars |
 | **Team Secrets** | **Doppler** (`nixie-ai / dev` and `prod`) | Free for up to 5 members. Locally run via `doppler run -- ...`; on HF Spaces synced to Space Secrets |
@@ -57,9 +57,9 @@ Setup order before starting Sprint 1 (all secrets live in **Doppler**, so Teymur
 2. **LLM Keys (Free Tiers):**
    - **Google Gemini (`aistudio.google.com`):** **`GEMINI_API_KEY`**.
    - **NVIDIA NIM (`build.nvidia.com`):** **`NVIDIA_NIM_API_KEY`** (free developer fallback tier).
-3. **Hugging Face (`huggingface.co`) — Docker Hosting (no card, needed by Sprint 2):**
-   - Create a new **Space** → SDK: **Docker** (Template: Blank), Hardware: **CPU Basic (2 vCPU · 16 GB RAM · Free)**.
-   - Set **`NIXIE_SERVER_API_KEY`** and production secrets from Doppler `prod` (`PORT=7860`).
+3. **Hugging Face (`huggingface.co`) — Free Space Hosting (no card, deployed in Sprint 2):**
+   - Create a new **Public Space** → SDK: **Gradio** (Template: **Blank**), Hardware: **CPU Basic (2 vCPU · 16 GB RAM · Free)**, Storage Bucket OFF, Dev Mode OFF.
+   - In Sprint 2 (`LEAD-07`), add **`NIXIE_SERVER_API_KEY`** and production secrets from Doppler `prod` into Space Settings → Variables and secrets.
 4. **Doppler Sync (`dashboard.doppler.com`):**
    - Upload secrets (`doppler secrets upload .env`) and invite Teymur to the `nixie-ai` project. Both engineers run everything locally with `doppler run -- uv run ...`.
 
@@ -183,7 +183,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    Engine["Nixie / Pixel Engine (C++17 + ImGui)"] -->|"HTTPS + X-API-Key"| Server["Hugging Face Spaces Docker (2 vCPU, 16 GB RAM): FastAPI + Sculta + Blender"]
+    Engine["Nixie / Pixel Engine (C++17 + ImGui)"] -->|"HTTPS + X-API-Key"| Server["Hugging Face Spaces Gradio+FastAPI (2 vCPU, 16 GB RAM): API + /ui + Sculta + Blender"]
     Server -->|"SQL (psycopg)"| PG["Supabase PostgreSQL (500 MB)"]
     Server -->|"S3 API (boto3)"| S3["Supabase Storage S3 (1 GB)"]
     S3 -->|"HTTPS Download"| Engine
@@ -408,11 +408,11 @@ erDiagram
 
 ---
 
-### 4.11. CLI, Scripts & Deployment (`src/nixie_ai/cli/`, `scripts/`, `Dockerfile`)
+### 4.11. CLI, Scripts & Deployment (`src/nixie_ai/cli/`, `scripts/`, `app.py`)
 
 - **`src/nixie_ai/cli/app.py`:** Typer + Rich CLI (`doctor`, `run-script`, `gen --backend auto|sculta|blender`, `serve`, and later `batch`). Uses `Annotated[..., typer.Option(...)]` for `ruff` `B008` compliance.
 - **`scripts/smoke_test_blender.py` / `smoke_test_sculta.py`:** Direct end-to-end verification without LLM calls.
-- **`Dockerfile` & `docker-compose.yml`:** CPU Docker image (Python 3.11 + `uv` + Node/`sculta-3d` + Headless Blender, listening on `$PORT` / `7860` for Hugging Face Spaces) + local compose setup.
+- **`app.py`, `packages.txt`, `requirements.txt` (HF Spaces) & optional `Dockerfile`:** `app.py` mounts a lightweight Gradio test UI onto our FastAPI server via `gr.mount_gradio_app(fastapi_app, demo, path="/ui")` on port `7860`; `packages.txt` installs system packages (`nodejs`, `npm`, `blender` / graphics libs) on Hugging Face Spaces `CPU Basic`. Optional `Dockerfile` remains available for self-hosted/local containers.
 
 ---
 
@@ -466,9 +466,9 @@ To truly understand every single line of code, do NOT copy files randomly. Build
 - **Key concepts:** non-blocking `JobManager` (`asyncio.create_task`), Postgres + SQLite fallback in `SessionStore`, `S3AssetStorage` uploading `model.glb` / `bundle.zip` / `preview.png` to Supabase Storage, `rollback(version)`, and **Backend Pinning**.
 - **Verify:** unit tests for `SessionStore` and `LocalAssetStorage`/`S3AssetStorage`.
 
-### Layer 6: HTTP API, CLI & Docker (`src/nixie_ai/api/`, `main.py`, `cli/app.py`, `Dockerfile`)
-- **Files:** `schemas.py`, `routes_*.py`, `main.py`, `cli/app.py`, `Dockerfile`, `docker-compose.yml`.
-- **Key concepts:** `create_app(settings, llm_client)` factory for clean testing, `X-API-Key` header verification, `httpx.ASGITransport` integration tests, Typer CLI (`doctor`, `run-script`, `gen`, `serve`), and Hugging Face Spaces Docker port `7860`.
+### Layer 6: HTTP API, CLI & HF Spaces Deploy (`src/nixie_ai/api/`, `main.py`, `cli/app.py`, `app.py`)
+- **Files:** `schemas.py`, `routes_*.py`, `main.py`, `cli/app.py`, `app.py`, `packages.txt`, `requirements.txt`, optional `Dockerfile`.
+- **Key concepts:** `create_app(settings, llm_client)` factory for clean testing, `X-API-Key` header verification, `httpx.ASGITransport` integration tests, Typer CLI (`doctor`, `run-script`, `gen`, `serve`), and Hugging Face Spaces (`Gradio` + `gr.mount_gradio_app` on port `7860`).
 - **Verify:** `uv run pytest -v`, `doppler run -- uv run nixie-ai doctor`, and `http://127.0.0.1:8000/docs`.
 
 ### Layer 7: Phase 2 (Quality Upgrade & Batch Mode)
@@ -496,7 +496,7 @@ To truly understand every single line of code, do NOT copy files randomly. Build
 | `config.py`, `backends/base.py`, `backends/router.py` | **Lead** | Configuration, contracts, `auto\|sculta\|blender` routing |
 | `backends/sculta.py`, `validation/postprocessor.py` | **Lead** | Sculta integration, `.glb` → `.gltf+.bin` unpack, auto-UV `TEXCOORD_0` |
 | `core/` (`session_store`, `job_manager`, `orchestrator`) + `storage/` | **Lead** | Supabase Postgres / SQLite, `S3AssetStorage`, job queue, orchestration |
-| `api/` (`schemas`, `routes_*`, `main.py`, `X-API-Key`) + `Dockerfile` | **Lead** | Engine HTTP API contract, HF Spaces Docker deploy, e2e tests |
+| `api/` (`schemas`, `routes_*`, `main.py`, `X-API-Key`) + `app.py` | **Lead** | Engine HTTP API contract, HF Spaces Gradio+FastAPI deploy, e2e tests |
 | `security/ast_sandbox.py` + `test_ast_sandbox.py` | **Teymur** | AST sandbox & security unit tests |
 | `validation/geometry_checks.py`, `gltf_validator.py` | **Teymur** | Engine-Safe Profile checks, Khronos validator wrapper, unit tests |
 | `llm/` (`parsers.py`, `prompt_loader.py`, `critic.py`) + `prompts/` | **Teymur** | Prompts (Blender + Sculta + Planner + Critic), few-shot examples, parsers |
@@ -568,8 +568,8 @@ To truly understand every single line of code, do NOT copy files randomly. Build
   - **Files:** `src/nixie_ai/api/*`, `src/nixie_ai/main.py`, `tests/test_api_flow.py` (`/health`, `/sessions`, `/messages`, `/jobs/{id}`, `/rollback/{ver}`, `/models`, `/assets/{id}/{file}`).
 - [ ] **`LEAD-06` [P1 · Sprint 2] — Typer CLI (`--backend`, `doctor`) & `Planner LLM`**
   - **Files:** `src/nixie_ai/cli/app.py`, `src/nixie_ai/llm/planner.py`, `prompts/planner_system.md`.
-- [ ] **`LEAD-07` [P1 · Sprint 2] — Containerization & Hugging Face Spaces Deployment**
-  - **Files:** `Dockerfile` (respecting `$PORT`, default `7860` for HF Spaces), `docker-compose.yml`, Doppler `prod` config sync, deploy to Hugging Face Spaces, share OpenAPI URL + `X-API-Key` with engine dev.
+- [ ] **`LEAD-07` [P1 · Sprint 2] — Hugging Face Spaces Deployment (`Gradio` + Mounted FastAPI)**
+  - **Files:** `app.py` (`gr.mount_gradio_app` exposing FastAPI REST API + `/ui` test panel on port `7860`), `packages.txt`, `requirements.txt`, optional `Dockerfile` for local containers, Doppler `prod` config sync, deploy to Hugging Face Spaces, share OpenAPI URL + `X-API-Key` with engine dev.
 
 ---
 
@@ -578,7 +578,7 @@ To truly understand every single line of code, do NOT copy files randomly. Build
 - **Sprint 1 — Core, DB, Storage & Both Backends (2–3 days):**
   - **Lead:** `LEAD-01` → `LEAD-02` → `LEAD-03` → `LEAD-04`.
   - **Teymur:** `TEYMUR-01` → `TEYMUR-02` → `TEYMUR-03` → `TEYMUR-04`.
-- **Sprint 2 — Cloud FastAPI, Docker Deploy, Prompts & VLM Critic (2–3 days):**
+- **Sprint 2 — Cloud FastAPI, HF Spaces Deploy, Prompts & VLM Critic (2–3 days):**
   - **Lead:** `LEAD-05` → `LEAD-06` → `LEAD-07`.
   - **Teymur:** `TEYMUR-05` → `TEYMUR-06`.
 - **Sprint 3 — Textures & Batch Pipeline (2–3 days):**

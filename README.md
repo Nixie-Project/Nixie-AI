@@ -37,7 +37,7 @@
 - `model.gltf` + `model.bin` + optional `textures/*.png` (using relative URIs, plus `bundle.zip` for HTTP download);
 - `model.glb` — a self-contained binary container normalized to the exact same geometry.
 
-Instead of relying on heavy local 3D diffusion models or requiring a GPU, Nixie-AI v2 uses a **Hybrid Dual-Backend (`Sculta` + `Headless Blender`)** driven by an automatic LLM failover cascade (**Gemini 3.8 → 2.5 → NVIDIA NIM Free**) and deployed on a **$0/month cloud stack** (Hugging Face Spaces Docker + Supabase PostgreSQL & S3 Storage + Doppler).
+Instead of relying on heavy local 3D diffusion models or requiring a GPU, Nixie-AI v2 uses a **Hybrid Dual-Backend (`Sculta` + `Headless Blender`)** driven by an automatic LLM failover cascade (**Gemini 3.8 → 2.5 → NVIDIA NIM Free**) and deployed on a **$0/month cloud stack** (Hugging Face Spaces (Gradio + FastAPI) + Supabase PostgreSQL & S3 Storage + Doppler).
 
 ---
 
@@ -101,7 +101,7 @@ Nixie-AI/
 │   └── cli/                       # Typer CLI (doctor, run-script, gen, serve, batch)
 ├── scripts/                       # Smoke tests and starter batch prompt lists
 ├── tests/                         # Unit and end-to-end integration tests
-├── Dockerfile                     # CPU container for Hugging Face Spaces (port 7860)
+├── app.py                         # Hugging Face Spaces entrypoint (FastAPI + Gradio /ui on port 7860)
 └── pyproject.toml                 # uv project manifest, dependencies, ruff & pytest config
 ```
 
@@ -119,7 +119,7 @@ Nixie-AI/
 | LLM / VLM Failover | **`litellm`** (**Gemini 3.8→2.5** → **NVIDIA NIM Free**) |
 | 3D Engines (CPU-Only) | **Sculta (`sculta-3d`)** + **Headless Blender** |
 | glTF Processing & Validation | **`pygltflib`**, **`trimesh`**, **`Pillow`**, **Khronos `glTF-Validator`** |
-| Hosting | **Hugging Face Spaces (Docker)** (2 vCPU, 16 GB RAM, `$0/mo`) |
+| Hosting | **Hugging Face Spaces (Gradio + FastAPI)** (`CPU Basic`, 2 vCPU, 16 GB RAM, `$0/mo`) |
 | CLI & Tooling | **`typer`**, **`rich`**, **`pytest`**, **`ruff`** |
 
 ---
@@ -176,5 +176,5 @@ doppler run -- uv run nixie-ai batch scripts/batch_prompts_starter.txt --workers
 
 - **Day 0 (Done):** Clean `uv` skeleton, free cloud stack provisioned (Supabase Postgres + S3 Storage, Doppler, Gemini + NVIDIA NIM), frozen v2 contracts & sprint tracker in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - **Sprint 1:** Core contracts & `LiteLLMClient` failover, `PostProcessor`, `ScultaBackend`, `BackendRouter`, Supabase `SessionStore` + `S3AssetStorage`, `ast_sandbox`, `geometry_checks`, `PromptLoader`, and upgraded `scene_helpers.py`.
-- **Sprint 2:** Cloud FastAPI server (`X-API-Key`), Typer CLI, `Planner LLM`, `VLM Visual Critic`, prompt/few-shot library, and **Hugging Face Spaces Docker** deployment.
+- **Sprint 2:** Cloud FastAPI server (`X-API-Key`), Typer CLI, `Planner LLM`, `VLM Visual Critic`, prompt/few-shot library, and **Hugging Face Spaces (Gradio + FastAPI)** deployment.
 - **Sprint 3:** Blender procedural texture baking (`textures/*.png`), parallel `nixie-ai batch`, HTML asset gallery, and full C++ engine integration.
